@@ -6,7 +6,7 @@ vi.mock('../../src/db/client', () => ({
   getCircular: vi.fn(),
 }));
 
-// Keep the real date-range pickers (pickLiveCircular, extractWeeklyAds,
+// Keep the real date-range pickers (scrapableCirculars, extractWeeklyAds,
 // selectWeeklyAd); mock only the network calls and the full scrape.
 vi.mock('../../src/scraper/kingsoopers', async () => {
   const actual = await vi.importActual<typeof import('../../src/scraper/kingsoopers')>('../../src/scraper/kingsoopers');
@@ -26,7 +26,7 @@ vi.mock('../../src/scraper/safeway', async () => {
   };
 });
 
-import { runLiveCircularCheck, handler } from '../../src/jobs/liveCircularCheck';
+import { runLiveCircularCheck } from '../../src/jobs/liveCircularCheck';
 import { getAllStores, getStoreInstance, getCircular } from '../../src/db/client';
 import {
   fetchCircularsList,
@@ -37,7 +37,7 @@ import {
   fetchPublications as sfwFetchPublications,
   fetchAndPersistWeeklyDeals as sfwFetchAndPersist,
 } from '../../src/scraper/safeway';
-import { NoCircularError } from '../../src/scraper/errors';
+import { NoCircularError, UpstreamRefusedError } from '../../src/scraper/errors';
 import { logger } from '../../src/logger';
 import type { CircularItem, StoreInstanceItem } from '../../src/types/database';
 
@@ -133,7 +133,7 @@ function persistResult(circularId: string, weekId: string, dealCount: number) {
   };
 }
 
-// 00:30 MST on Fri 2026-11-27: the first scheduled run after the post-holiday ads start.
+// 00:30 MST on Fri 2026-11-27: just after the post-holiday ads start.
 const FRI_NOV_27_0030_MST = new Date('2026-11-27T07:30:00Z');
 // 09:00 MST on Wed 2026-11-25: the holiday ad is still live, the next one is pre-scraped.
 const WED_NOV_25_0900_MST = new Date('2026-11-25T16:00:00Z');
@@ -218,9 +218,8 @@ describe('runLiveCircularCheck — store missing its live ad', () => {
     const report = await runLiveCircularCheck();
 
     expect(getCircular).toHaveBeenCalledWith(SFW_STORE.instanceId, '2026-W48');
-    // No preview option: the canonical path selects the ad covering today.
     expect(sfwFetchAndPersist).toHaveBeenCalledTimes(1);
-    expect(sfwFetchAndPersist).toHaveBeenCalledWith(SFW_STORE.identifiers, SFW_STORE.instanceId, 'America/Denver');
+    expect(sfwFetchAndPersist).toHaveBeenCalledWith(SFW_STORE.identifiers, SFW_STORE.instanceId, 'America/Denver', { preview: false });
     expect(report.results).toEqual([
       { instanceId: SFW_STORE.instanceId, result: 'scraped', circularId: '200', weekId: '2026-W48', dealCount: 5, persisted: true },
     ]);
@@ -343,16 +342,6 @@ describe('runLiveCircularCheck — no ad upstream', () => {
       { instanceId: KS_STORE.instanceId, result: 'no_live_ad', message: 'No preview weekly ad circular found' },
     ]);
   });
-
-  it('the Lambda handler resolves (does not throw) when no ad is upstream', async () => {
-    vi.mocked(getAllStores).mockResolvedValue([KS_STORE, SFW_STORE]);
-    vi.mocked(fetchCircularsList).mockResolvedValue([]);
-    mockSafewayPublications([]);
-
-    const report = await handler(undefined, {} as any, () => {});
-
-    expect(report!.results.map((r) => r.result)).toEqual(['no_live_ad', 'no_live_ad']);
-  });
 });
 
 describe('runLiveCircularCheck — store selection and failures', () => {
@@ -395,7 +384,7 @@ describe('runLiveCircularCheck — store selection and failures', () => {
     ]);
   });
 
-  it('keeps checking other stores when one store errors, and the handler then fails', async () => {
+  it('keeps checking other stores when one store errors', async () => {
     vi.mocked(getAllStores).mockResolvedValue([KS_STORE, SFW_STORE]);
     vi.mocked(fetchCircularsList).mockRejectedValue(new Error('Scraper worker error: 502 - bad gateway'));
     mockSafewayPublications([SFW_POST_HOLIDAY]);
@@ -407,9 +396,22 @@ describe('runLiveCircularCheck — store selection and failures', () => {
       { instanceId: KS_STORE.instanceId, result: 'error', message: 'Scraper worker error: 502 - bad gateway' },
       { instanceId: SFW_STORE.instanceId, result: 'scraped', circularId: '200', weekId: '2026-W48', dealCount: 5, persisted: true },
     ]);
+  });
 
-    await expect(handler(undefined, {} as any, () => {})).rejects.toThrow(
-      `live circular check failed for: ${KS_STORE.instanceId}`,
-    );
+  it('after a refusal, asks that chain nothing more but still checks the others', async () => {
+    const ks2 = makeStore({ instanceId: 'kingsoopers:second' });
+    vi.mocked(getAllStores).mockResolvedValue([KS_STORE, ks2, SFW_STORE]);
+    vi.mocked(fetchCircularsList).mockRejectedValue(new UpstreamRefusedError('refused', 403));
+    mockSafewayPublications([SFW_POST_HOLIDAY]);
+    vi.mocked(getCircular).mockResolvedValue(storedCircular(SFW_STORE.instanceId, '2026-W48', '200'));
+
+    const report = await runLiveCircularCheck();
+
+    expect(report.results).toEqual([
+      { instanceId: KS_STORE.instanceId, result: 'refused', status: 403, message: 'refused' },
+      { instanceId: 'kingsoopers:second', result: 'skipped', reason: 'chain_refused' },
+      { instanceId: SFW_STORE.instanceId, result: 'already_scraped', circularId: '200', weekId: '2026-W48' },
+    ]);
+    expect(fetchCircularsList).toHaveBeenCalledTimes(1);
   });
 });

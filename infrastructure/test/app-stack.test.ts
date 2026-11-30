@@ -17,6 +17,7 @@ jest.mock('aws-cdk-lib/aws-lambda-nodejs', () => {
         memorySize: props.memorySize,
         timeout: props.timeout,
         environment: props.environment,
+        retryAttempts: props.retryAttempts,
       });
     }
   }
@@ -126,41 +127,36 @@ describe('AppStack', () => {
     });
   });
 
-  test('live-circular check Lambda has a 10 minute timeout and table access env', () => {
-    const fns = template.findResources('AWS::Lambda::Function', {
-      Properties: { Timeout: 600 },
-    });
-    const ids = Object.keys(fns);
-    expect(ids).toHaveLength(1);
-    expect(ids[0]).toMatch(/^LiveCircularCheckFunction/);
-    expect(fns[ids[0]].Properties.Environment.Variables).toMatchObject({
-      STAGE: 'prod',
-      TABLE_NAME: expect.anything(),
+  test('the planner is the only recurring schedule', () => {
+    template.resourceCountIs('AWS::Scheduler::Schedule', 1);
+  });
+
+  test('preview worker never retries immediately: Lambda async retries are off', () => {
+    template.resourceCountIs('AWS::Lambda::EventInvokeConfig', 1);
+    template.hasResourceProperties('AWS::Lambda::EventInvokeConfig', {
+      FunctionName: { Ref: Match.stringLikeRegexp('^PreviewWorkerFunction') },
+      MaximumRetryAttempts: 0,
     });
   });
 
-  test('live-circular check runs twice daily in Mountain time, targeting its Lambda', () => {
-    template.hasResourceProperties('AWS::Scheduler::Schedule', {
-      Name: 'live-circular-check',
-      ScheduleExpression: 'cron(30 0,12 * * ? *)',
-      ScheduleExpressionTimezone: 'America/Denver',
-      FlexibleTimeWindow: { Mode: 'OFF' },
-      Target: Match.objectLike({
-        Arn: { 'Fn::GetAtt': [Match.stringLikeRegexp('^LiveCircularCheckFunction'), 'Arn'] },
-        RoleArn: { 'Fn::GetAtt': [Match.stringLikeRegexp('^LiveCheckInvokeRole'), 'Arn'] },
-      }),
+  test('preview worker has what it needs to schedule its own next-day retry', () => {
+    const fns = template.findResources('AWS::Lambda::Function');
+    const worker = Object.entries(fns).find(([id]) => /^PreviewWorkerFunction/.test(id))![1];
+    expect(worker.Properties.Timeout).toBe(120);
+    expect(worker.Properties.Environment.Variables).toMatchObject({
+      SCHEDULER_INVOKE_ROLE_ARN: { 'Fn::GetAtt': [expect.stringMatching(/^SchedulerInvokeRole/), 'Arn'] },
+      SCHEDULE_GROUP_NAME: 'preview-scrape',
+      SCHEDULE_WINDOW_START_HOUR: '12',
+      SCHEDULE_WINDOW_END_HOUR: '23',
     });
-  });
 
-  test('live-circular check Lambda can write the deals table', () => {
     const policies = template.findResources('AWS::IAM::Policy');
-    const liveCheckPolicy = Object.entries(policies).find(([, p]) =>
-      (p.Properties.Roles as { Ref: string }[]).some((r) => /^LiveCircularCheckFunctionServiceRole/.test(r.Ref)),
-    );
-    expect(liveCheckPolicy).toBeDefined();
-    const actions = (liveCheckPolicy![1].Properties.PolicyDocument.Statement as { Action: string | string[] }[])
+    const policy = Object.values(policies).find((p) =>
+      (p.Properties.Roles as { Ref: string }[]).some((r) => /^PreviewWorkerFunctionServiceRole/.test(r.Ref)),
+    )!;
+    const actions = (policy.Properties.PolicyDocument.Statement as { Action: string | string[] }[])
       .flatMap((s) => (Array.isArray(s.Action) ? s.Action : [s.Action]));
-    expect(actions).toEqual(expect.arrayContaining(['dynamodb:PutItem', 'dynamodb:BatchWriteItem', 'ssm:GetParameter']));
+    expect(actions).toEqual(expect.arrayContaining(['scheduler:CreateSchedule', 'iam:PassRole', 'dynamodb:PutItem', 'ssm:GetParameter']));
   });
 
   test('S3 bucket blocks all public access', () => {

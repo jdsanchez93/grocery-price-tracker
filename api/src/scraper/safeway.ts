@@ -2,9 +2,14 @@ import { writeDeals, writeCircular, getCircular, deleteCircularAndDeals } from '
 import { SafewayIdentifiers, circularWeekId, todayInStoreTz } from '../types/database';
 import { findCanonicalProductId } from './products';
 import type { StandardDeal } from './types';
-import { NoCircularError } from './errors';
+import { NoCircularError, UpstreamRefusedError, isRefusalStatus } from './errors';
 
 export { NoCircularError };
+
+function flippError(status: number, body: string): Error {
+  const message = `Flipp API error: ${status} - ${body}`;
+  return isRefusalStatus(status) ? new UpstreamRefusedError(message, status) : new Error(message);
+}
 
 export interface WeeklyAdMetadata {
   circularId: string;
@@ -90,7 +95,7 @@ export async function fetchPublications(
 
   if (!response.ok) {
     const errorBody = await response.text();
-    throw new Error(`Flipp API error: ${response.status} - ${errorBody}`);
+    throw flippError(response.status, errorBody);
   }
 
   const json: FlippPublication[] = await response.json();
@@ -181,7 +186,7 @@ export async function fetchProducts(
 
   if (!response.ok) {
     const errorBody = await response.text();
-    throw new Error(`Flipp API error: ${response.status} - ${errorBody}`);
+    throw flippError(response.status, errorBody);
   }
 
   const json: FlippProduct[] = await response.json();

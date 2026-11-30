@@ -206,7 +206,7 @@ export function getWeekIdForDate(date: Date): string {
 }
 
 // The weekId a circular is stored under, from its store-local start date ("YYYY-MM-DD").
-// Both scrapers' persist paths and the live-circular check use this, so a "is this ad
+// Both scrapers' persist paths and the scrape jobs' pre-checks use this, so a "is this ad
 // already stored?" pre-check always looks in the same partition the scrape writes to.
 export function circularWeekId(startDate: string): string {
   return getWeekIdForDate(new Date(startDate + 'T12:00:00'));

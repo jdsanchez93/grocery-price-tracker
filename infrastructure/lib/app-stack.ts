@@ -74,20 +74,32 @@ export class AppStack extends cdk.Stack {
     // --- Scheduled preview-scrape: worker + planner Lambdas + EventBridge ---
 
     // Worker Lambda: scrapes one store's preview circular. Invoked by per-store
-    // one-time EventBridge schedules created by the planner.
+    // one-time EventBridge schedules created by the planner, or by the worker
+    // itself when it schedules a next-day retry.
+    //
+    // retryAttempts: 0 turns off Lambda's default of two immediate async retries.
+    // After a failure the worker decides: one retry the next day, or none if the
+    // upstream refused the request. The timeout is longer than a scrape needs so
+    // that a hung upstream call (30s fetch timeouts) leaves time to schedule it.
     const previewWorkerFunction = new NodejsFunction(this, 'PreviewWorkerFunction', {
       entry: path.join(__dirname, '../../api/src/jobs/previewScrapeWorker.ts'),
       handler: 'handler',
       runtime: cdk.aws_lambda.Runtime.NODEJS_22_X,
       memorySize: 512,
-      timeout: cdk.Duration.seconds(60),
+      timeout: cdk.Duration.minutes(2),
+      retryAttempts: 0,
       bundling: {
         format: cdk.aws_lambda_nodejs.OutputFormat.ESM,
         minify: true,
         sourceMap: true,
         target: 'node22',
         forceDockerBundling: false,
-        externalModules: ['@aws-sdk/*'],
+        // Bundles @aws-sdk/client-scheduler, like the planner below.
+        externalModules: [
+          '@aws-sdk/client-dynamodb',
+          '@aws-sdk/lib-dynamodb',
+          '@aws-sdk/client-ssm',
+        ],
         banner: "import { createRequire } from 'module'; const require = createRequire(import.meta.url);",
       },
       environment: {
@@ -95,6 +107,8 @@ export class AppStack extends cdk.Stack {
         TABLE_NAME: props.dealsTable.tableName,
         KROGER_SCOPE: props.krogerScope || '',
         LOG_LEVEL: 'info',
+        SCHEDULE_WINDOW_START_HOUR: '12',
+        SCHEDULE_WINDOW_END_HOUR: '23',
       },
     });
     props.dealsTable.grantReadWriteData(previewWorkerFunction);
@@ -114,6 +128,21 @@ export class AppStack extends cdk.Stack {
     const previewScheduleGroup = new cdk.aws_scheduler.CfnScheduleGroup(this, 'PreviewScheduleGroup', {
       name: 'preview-scrape',
     });
+
+    // The worker schedules its own next-day retry. It takes its own ARN from the
+    // invocation context (an env var would be a circular reference).
+    previewWorkerFunction.addEnvironment('SCHEDULER_INVOKE_ROLE_ARN', schedulerInvokeRole.roleArn);
+    previewWorkerFunction.addEnvironment('SCHEDULE_GROUP_NAME', previewScheduleGroup.name!);
+    previewWorkerFunction.addToRolePolicy(new cdk.aws_iam.PolicyStatement({
+      actions: ['scheduler:CreateSchedule'],
+      resources: [
+        `arn:aws:scheduler:${this.region}:${this.account}:schedule/${previewScheduleGroup.name}/*`,
+      ],
+    }));
+    previewWorkerFunction.addToRolePolicy(new cdk.aws_iam.PolicyStatement({
+      actions: ['iam:PassRole'],
+      resources: [schedulerInvokeRole.roleArn],
+    }));
 
     // Planner Lambda: weekly trigger fans out per-store one-time schedules.
     // @aws-sdk/client-scheduler is NOT in the Lambda Node 22 runtime defaults
@@ -189,6 +218,7 @@ export class AppStack extends cdk.Stack {
     previewPlannerFunction.grantInvoke(plannerInvokeRole);
 
     // Recurring schedule: fires the planner once a week, Tuesday 9am Mountain.
+    // nextPlannerDate in api/src/jobs/workerSchedule.ts assumes Tuesday.
     new cdk.aws_scheduler.CfnSchedule(this, 'WeeklyPlannerSchedule', {
       name: 'preview-scrape-planner',
       scheduleExpression: 'cron(0 9 ? * TUE *)',
@@ -197,60 +227,6 @@ export class AppStack extends cdk.Stack {
       target: {
         arn: previewPlannerFunction.functionArn,
         roleArn: plannerInvokeRole.roleArn,
-      },
-    });
-
-    // --- Live-circular check: "is the ad covering today stored?" ---
-    // Backstop for the Tuesday preview scrape, which misses any ad the chain
-    // hasn't published yet (Safeway's post-Thanksgiving 2026 ad). For each store
-    // it reads upstream ad metadata, and runs a full scrape only when the ad
-    // covering today isn't stored. Stores run sequentially in one invocation,
-    // so the timeout leaves room for several ~60s Kroger scrapes in a bad week.
-    const liveCircularCheckFunction = new NodejsFunction(this, 'LiveCircularCheckFunction', {
-      entry: path.join(__dirname, '../../api/src/jobs/liveCircularCheck.ts'),
-      handler: 'handler',
-      runtime: cdk.aws_lambda.Runtime.NODEJS_22_X,
-      memorySize: 512,
-      timeout: cdk.Duration.minutes(10),
-      bundling: {
-        format: cdk.aws_lambda_nodejs.OutputFormat.ESM,
-        minify: true,
-        sourceMap: true,
-        target: 'node22',
-        forceDockerBundling: false,
-        externalModules: ['@aws-sdk/*'],
-        banner: "import { createRequire } from 'module'; const require = createRequire(import.meta.url);",
-      },
-      environment: {
-        STAGE: 'prod',
-        TABLE_NAME: props.dealsTable.tableName,
-        KROGER_SCOPE: props.krogerScope || '',
-        LOG_LEVEL: 'info',
-      },
-    });
-    props.dealsTable.grantReadWriteData(liveCircularCheckFunction);
-    liveCircularCheckFunction.addToRolePolicy(new cdk.aws_iam.PolicyStatement({
-      actions: ['ssm:GetParameter'],
-      resources: ssmKrogerScraperParamArns,
-    }));
-
-    const liveCheckInvokeRole = new cdk.aws_iam.Role(this, 'LiveCheckInvokeRole', {
-      assumedBy: new cdk.aws_iam.ServicePrincipal('scheduler.amazonaws.com'),
-    });
-    liveCircularCheckFunction.grantInvoke(liveCheckInvokeRole);
-
-    // Twice a day, Mountain time (all current stores are in Denver). 00:30 runs
-    // just after the date rolls over, so an ad published any time before its
-    // start day is stored before morning. 12:30 catches an ad published on its
-    // start day.
-    new cdk.aws_scheduler.CfnSchedule(this, 'LiveCircularCheckSchedule', {
-      name: 'live-circular-check',
-      scheduleExpression: 'cron(30 0,12 * * ? *)',
-      scheduleExpressionTimezone: 'America/Denver',
-      flexibleTimeWindow: { mode: 'OFF' },
-      target: {
-        arn: liveCircularCheckFunction.functionArn,
-        roleArn: liveCheckInvokeRole.roleArn,
       },
     });
 

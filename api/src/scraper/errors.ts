@@ -12,3 +12,19 @@ export class NoCircularError extends Error {
     this.name = 'NoCircularError';
   }
 }
+
+/**
+ * Thrown when an upstream (Kroger, Flipp) refuses a request with 403 or 429.
+ * Callers must not retry automatically: more requests after a refusal only make
+ * a block more likely. Stop, log it, and let a person look.
+ */
+export class UpstreamRefusedError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = 'UpstreamRefusedError';
+  }
+}
+
+export function isRefusalStatus(status: number): boolean {
+  return status === 403 || status === 429;
+}

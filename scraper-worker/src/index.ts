@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import { scrapeKingSoopers, fetchKingSoopersCirculars } from './kingsoopers.js';
+import { UpstreamRefusedError } from './errors.js';
 
 const app = new Hono();
 const API_KEY = process.env.API_KEY;
@@ -16,6 +17,17 @@ app.use('*', async (c, next) => {
     return c.json({ error: 'Unauthorized' }, 401);
   }
   await next();
+});
+
+// A Kroger refusal goes back as 424 + upstreamStatus. Not 403 or 502: Cloudflare
+// sits in front of this service and can produce or replace those itself.
+app.onError((err, c) => {
+  if (err instanceof UpstreamRefusedError) {
+    console.error(`[upstream refused] ${err.status} — ${err.message.slice(0, 300)}`);
+    return c.json({ error: `Kroger refused the request (${err.status})`, upstreamStatus: err.status }, 424);
+  }
+  console.error(err);
+  return c.text('Internal Server Error', 500);
 });
 
 app.post('/scrape/kingsoopers', async (c) => {

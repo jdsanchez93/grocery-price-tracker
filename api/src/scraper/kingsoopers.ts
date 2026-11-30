@@ -12,7 +12,7 @@ export type { StandardDeal } from './types';
 // (lets route handlers do one `instanceof NoCircularError` check regardless
 // of which chain produced the error).
 export { NoCircularError } from './errors';
-import { NoCircularError } from './errors';
+import { NoCircularError, UpstreamRefusedError, isRefusalStatus } from './errors';
 
 interface KingSoopersAd {
   id?: string;
@@ -348,6 +348,27 @@ interface ScraperWorkerResponse {
   circularId: string;
   circularDates: { startDate: string; endDate: string };
   timezone: string;
+  // Set when Kroger refused a BOGO detail request mid-scrape. The worker stops
+  // asking at that point, so the remaining BOGO deals have no UPCs.
+  bogoRefusedStatus?: number;
+}
+
+/**
+ * Error for a non-OK scraper-worker response. Only the worker's own
+ * `upstreamStatus` field marks a Kroger refusal; a bare 403 could come from
+ * Cloudflare in front of the worker.
+ */
+function scraperWorkerError(status: number, body: string): Error {
+  const message = `Scraper worker error: ${status} - ${body}`;
+  try {
+    const { upstreamStatus } = JSON.parse(body) as { upstreamStatus?: number };
+    if (upstreamStatus !== undefined && isRefusalStatus(upstreamStatus)) {
+      return new UpstreamRefusedError(message, upstreamStatus);
+    }
+  } catch {
+    // body wasn't JSON
+  }
+  return new Error(message);
 }
 
 export interface CircularSummary {
@@ -379,14 +400,13 @@ export async function fetchCircularsList(
     }),
   });
   if (!response.ok) {
-    const errorBody = await response.text();
-    throw new Error(`Scraper worker error: ${response.status} - ${errorBody}`);
+    throw scraperWorkerError(response.status, await response.text());
   }
   const { circulars } = (await response.json()) as { circulars: CircularSummary[] };
   return circulars;
 }
 
-export interface LiveCircular {
+export interface ScrapableCircular {
   circularId: string;
   previewCircular: boolean;
   startDate: string; // store-local YYYY-MM-DD
@@ -395,27 +415,19 @@ export interface LiveCircular {
 }
 
 /**
- * From a `fetchCircularsList` result, the weekly ad whose store-local date range
- * covers `today` (store-local "YYYY-MM-DD"), or null if none does. Picked by
- * dates rather than by Kroger's `previewCircular` flag, so the answer doesn't
- * depend on when Kroger flips that flag. If two ads cover today, the one that
- * started most recently wins.
+ * From a `fetchCircularsList` result, the ads a scrape can actually fetch. The
+ * scraper-worker takes the first circular matching the `preview` flag it's
+ * given, so that's at most one current and one preview ad. Anything else in the
+ * list can't be targeted.
  */
-export function pickLiveCircular(
-  circulars: CircularSummary[],
-  today: string
-): LiveCircular | null {
-  const covering = circulars
-    .map((c) => ({
-      circularId: c.circularId,
-      previewCircular: c.previewCircular,
-      startDate: toStoreLocalDate(c.startDate, c.timezone),
-      endDate: toStoreLocalDate(c.endDate, c.timezone),
-    }))
-    .filter((c) => c.startDate <= today && today <= c.endDate)
-    .sort((a, b) => b.startDate.localeCompare(a.startDate));
-  const live = covering[0];
-  return live ? { ...live, weekId: circularWeekId(live.startDate) } : null;
+export function scrapableCirculars(circulars: CircularSummary[]): ScrapableCircular[] {
+  return [false, true].flatMap((preview) => {
+    const c = circulars.find((x) => x.previewCircular === preview);
+    if (!c) return [];
+    const startDate = toStoreLocalDate(c.startDate, c.timezone);
+    const endDate = toStoreLocalDate(c.endDate, c.timezone);
+    return [{ circularId: c.circularId, previewCircular: preview, startDate, endDate, weekId: circularWeekId(startDate) }];
+  });
 }
 
 async function callScraperWorker(
@@ -446,7 +458,7 @@ async function callScraperWorker(
       }
       throw new NoCircularError(msg);
     }
-    throw new Error(`Scraper worker error: ${response.status} - ${errorBody}`);
+    throw scraperWorkerError(response.status, errorBody);
   }
   return response.json() as Promise<ScraperWorkerResponse>;
 }
@@ -518,7 +530,10 @@ export async function fetchWeeklyDeals(
   identifiers: KingSoopersIdentifiers,
   options: { preview?: boolean } = {}
 ): Promise<{ deals: StandardDeal[]; circularId: string; circularDates: { startDate: string; endDate: string }; timezone: string }> {
-  const { deals, bogoData, circularId, circularDates, timezone } = await callScraperWorker(identifiers, Boolean(options.preview));
+  const { deals, bogoData, circularId, circularDates, timezone, bogoRefusedStatus } = await callScraperWorker(identifiers, Boolean(options.preview));
+  if (bogoRefusedStatus !== undefined) {
+    logger.error({ status: bogoRefusedStatus, storeId: identifiers.storeId, circularId }, 'upstream refused BOGO detail requests; some BOGO prices are missing');
+  }
   await _resolveBogoFromWorkerData(deals, bogoData, identifiers.storeId);
   return { deals, circularId, circularDates, timezone };
 }

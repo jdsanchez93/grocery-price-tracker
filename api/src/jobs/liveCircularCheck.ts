@@ -1,19 +1,8 @@
-import type { Handler } from 'aws-lambda';
 import { logger } from '../logger';
 import { getAllStores, getStoreInstance, getCircular } from '../db/client';
-import { circularWeekId, todayInStoreTz, type StoreInstanceItem } from '../types/database';
-import { NoCircularError } from '../scraper/errors';
-import {
-  fetchCircularsList,
-  pickLiveCircular,
-  fetchAndPersistWeeklyDeals as fetchAndPersistKingSoopersWeeklyDeals,
-} from '../scraper/kingsoopers';
-import {
-  fetchPublications as fetchSafewayPublications,
-  extractWeeklyAds as extractSafewayWeeklyAds,
-  selectWeeklyAd as selectSafewayWeeklyAd,
-  fetchAndPersistWeeklyDeals as fetchAndPersistSafewayWeeklyDeals,
-} from '../scraper/safeway';
+import { todayInStoreTz, type StoreInstanceItem } from '../types/database';
+import { NoCircularError, UpstreamRefusedError } from '../scraper/errors';
+import { fetchStoreAds } from './storeAds';
 
 export interface LiveCheckOptions {
   dryRun?: boolean;
@@ -32,65 +21,15 @@ export type LiveCheckResult =
   // The live ad's partition already holds a different circular. A non-force
   // scrape would mix both ads' deals in one partition, so leave it for a human.
   | { instanceId: string; result: 'partition_conflict'; circularId: string; weekId: string; storedCircularId: string }
-  | { instanceId: string; result: 'skipped'; reason: 'disabled' | 'sprouts' | 'store_not_found' }
+  | { instanceId: string; result: 'skipped'; reason: 'disabled' | 'sprouts' | 'store_not_found' | 'chain_refused' }
+  // The upstream refused the request (403/429). Other stores of the same chain
+  // are then skipped as chain_refused.
+  | { instanceId: string; result: 'refused'; status: number; message: string }
   | { instanceId: string; result: 'error'; message: string };
 
 export interface LiveCheckReport {
   dryRun: boolean;
   results: LiveCheckResult[];
-}
-
-type PersistResult = Awaited<ReturnType<typeof fetchAndPersistKingSoopersWeeklyDeals>>;
-
-interface LiveAdPeek {
-  circularId: string;
-  startDate: string; // store-local YYYY-MM-DD
-  endDate: string;   // store-local YYYY-MM-DD
-  weekId: string;    // partition the scrape below writes to
-  scrape: () => Promise<PersistResult>;
-}
-
-/**
- * Find the upstream ad whose dates cover today, using each chain's cheap
- * metadata call only (Kroger circulars list via the scraper-worker, Flipp
- * publications). No deals are fetched here.
- */
-async function peekLiveAd(store: StoreInstanceItem): Promise<LiveAdPeek | null> {
-  const today = todayInStoreTz(store.timezone);
-  const { identifiers, instanceId, timezone } = store;
-
-  switch (identifiers.type) {
-    case 'kingsoopers': {
-      const live = pickLiveCircular(await fetchCircularsList(identifiers), today);
-      if (!live) return null;
-      return {
-        circularId: live.circularId,
-        startDate: live.startDate,
-        endDate: live.endDate,
-        weekId: live.weekId,
-        // The scraper-worker picks a circular by its preview flag. Passing the
-        // live ad's own flag targets this ad whether Kroger lists it as the
-        // current circular or still as the preview.
-        scrape: () => fetchAndPersistKingSoopersWeeklyDeals(identifiers, instanceId, { preview: live.previewCircular }),
-      };
-    }
-    case 'safeway': {
-      const { publications } = await fetchSafewayPublications(identifiers);
-      const live = selectSafewayWeeklyAd(extractSafewayWeeklyAds(publications), today, false);
-      if (!live) return null;
-      return {
-        circularId: live.circularId,
-        startDate: live.startDate,
-        endDate: live.endDate,
-        weekId: circularWeekId(live.startDate),
-        // No preview flag: fetchAndPersistWeeklyDeals selects this same ad
-        // through selectWeeklyAd.
-        scrape: () => fetchAndPersistSafewayWeeklyDeals(identifiers, instanceId, timezone),
-      };
-    }
-    case 'sprouts':
-      return null; // filtered out before peeking; kept for exhaustiveness
-  }
 }
 
 async function checkStore(store: StoreInstanceItem, dryRun: boolean): Promise<LiveCheckResult> {
@@ -99,7 +38,9 @@ async function checkStore(store: StoreInstanceItem, dryRun: boolean): Promise<Li
   if (store.identifiers.type === 'sprouts') return { instanceId, result: 'skipped', reason: 'sprouts' };
 
   try {
-    const live = await peekLiveAd(store);
+    const today = todayInStoreTz(store.timezone);
+    // Ads are sorted earliest first; if two cover today, the newest wins.
+    const live = (await fetchStoreAds(store)).filter((ad) => ad.startDate <= today).at(-1);
     if (!live) {
       logger.info({ instanceId }, 'live check: no ad covering today upstream');
       return { instanceId, result: 'no_live_ad', message: 'No ad covering today upstream' };
@@ -154,25 +95,28 @@ async function checkStore(store: StoreInstanceItem, dryRun: boolean): Promise<Li
       return { instanceId, result: 'no_live_ad', message: err.message };
     }
     const message = err instanceof Error ? err.message : String(err);
+    if (err instanceof UpstreamRefusedError) {
+      logger.error({ instanceId, status: err.status, err: message }, 'live check: upstream refused the request');
+      return { instanceId, result: 'refused', status: err.status, message };
+    }
     logger.error({ instanceId, err: message }, 'live check: failed');
     return { instanceId, result: 'error', message };
   }
 }
 
 /**
- * For each enabled store, make sure the ad covering today (store-local date)
- * is stored, and scrape it if it isn't. Catches ads the Tuesday preview scrape
- * missed because they weren't published yet (e.g. Safeway's post-Thanksgiving
- * 2026 ad starting Fri Nov 27).
+ * Manual check: for each enabled store (or one), is the ad covering today
+ * (store-local date) stored? Scrape it if it isn't. Not scheduled: it runs only
+ * from POST /admin/scheduler/live-check-now. The automatic recovery for a missed
+ * ad is the preview-scrape worker's retry.
  *
  * The "already stored?" check uses metadata only and looks in the partition the
  * scrape would write to, so a store whose live ad is stored costs one upstream
- * metadata call and one DDB read. Stores run sequentially: a full scrape is the
- * expensive case, and one at a time keeps the load on the scraper-worker and
- * upstream APIs the same as a manual scrape.
+ * metadata call and one DDB read. Stores run sequentially.
  *
  * Per-store failures are reported in the results and don't stop the other
- * stores. In dryRun mode nothing is written (upstream metadata is still read).
+ * stores, except that a refusal (403/429) stops the rest of that chain. In
+ * dryRun mode nothing is written (upstream metadata is still read).
  */
 export async function runLiveCircularCheck(opts: LiveCheckOptions = {}): Promise<LiveCheckReport> {
   const dryRun = opts.dryRun ?? false;
@@ -189,8 +133,16 @@ export async function runLiveCircularCheck(opts: LiveCheckOptions = {}): Promise
   }
 
   const results: LiveCheckResult[] = [];
+  const refusedChains = new Set<string>();
   for (const store of stores) {
-    results.push(await checkStore(store, dryRun));
+    const chain = store.identifiers.type;
+    if (refusedChains.has(chain)) {
+      results.push({ instanceId: store.instanceId, result: 'skipped', reason: 'chain_refused' });
+      continue;
+    }
+    const result = await checkStore(store, dryRun);
+    if (result.result === 'refused') refusedChains.add(chain);
+    results.push(result);
   }
 
   const counts: Record<string, number> = {};
@@ -199,15 +151,3 @@ export async function runLiveCircularCheck(opts: LiveCheckOptions = {}): Promise
 
   return { dryRun, results };
 }
-
-export const handler: Handler<unknown, LiveCheckReport> = async () => {
-  const report = await runLiveCircularCheck({ dryRun: false });
-  const failed = report.results.filter((r) => r.result === 'error');
-  if (failed.length > 0) {
-    // Fail the invocation so it shows in the Lambda Errors metric. Lambda's
-    // async retries re-run the whole check, which is cheap for the stores that
-    // already succeeded (they short-circuit as already_scraped).
-    throw new Error(`live circular check failed for: ${failed.map((r) => r.instanceId).join(', ')}`);
-  }
-  return report;
-};
