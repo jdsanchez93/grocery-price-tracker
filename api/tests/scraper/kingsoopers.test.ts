@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, type MockInstance, beforeEach, afterEach } from 'vitest';
-import { standardizeKingSoopersAd, StandardDeal, fetchWeeklyDeals, _resetTokenCache, _getKrogerPriceVariants, _fetchProductPrices, _fetchProductPricesByTerm, _resolveBogoFromWorkerData, toStoreLocalDate, NoCircularError, fetchCircularsList } from '../../src/scraper/kingsoopers';
+import { standardizeKingSoopersAd, StandardDeal, fetchWeeklyDeals, _resetTokenCache, _getKrogerPriceVariants, _fetchProductPrices, _fetchProductPricesByTerm, _resolveBogoFromWorkerData, toStoreLocalDate, NoCircularError, fetchCircularsList, scrapableCirculars } from '../../src/scraper/kingsoopers';
 
 vi.mock('../../src/config', () => ({
   getKrogerCreds: vi.fn().mockResolvedValue({
@@ -1222,5 +1222,53 @@ describe('fetchCircularsList', () => {
     await expect(
       fetchCircularsList({ type: 'kingsoopers', storeId: 'store-1', facilityId: 'fac-1' })
     ).rejects.toThrow(/Scraper worker error: 500/);
+  });
+});
+
+describe('scrapableCirculars', () => {
+  // Thanksgiving 2026 in Mountain time: holiday ad Wed Nov 18 → Thu Nov 26,
+  // next ad Fri Nov 27 → Tue Dec 1, listed by Kroger as the preview.
+  const holiday = { circularId: 'holiday', previewCircular: false, startDate: '2026-11-18T07:00:00Z', endDate: '2026-11-27T06:59:59Z', timezone: 'America/Denver' };
+  const next = { circularId: 'next', previewCircular: true, startDate: '2026-11-27T07:00:00Z', endDate: '2026-12-02T06:59:59Z', timezone: 'America/Denver' };
+
+  it('lists the current and preview ads with store-local dates and weekIds', () => {
+    expect(scrapableCirculars([next, holiday])).toEqual([
+      { circularId: 'holiday', previewCircular: false, startDate: '2026-11-18', endDate: '2026-11-26', weekId: '2026-W47' },
+      { circularId: 'next', previewCircular: true, startDate: '2026-11-27', endDate: '2026-12-01', weekId: '2026-W48' },
+    ]);
+  });
+
+  it('keeps only the first ad per flag, which is the one the scraper-worker picks', () => {
+    expect(scrapableCirculars([next, { ...next, circularId: 'second-preview' }]).map((c) => c.circularId)).toEqual(['next']);
+  });
+
+  it('returns nothing for an empty list', () => {
+    expect(scrapableCirculars([])).toEqual([]);
+  });
+});
+
+describe('scraper-worker refusals', () => {
+  const ids = { type: 'kingsoopers' as const, storeId: 'store-1', facilityId: 'fac-1' };
+  const respond = (status: number, body: string) =>
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, { status })));
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each([403, 429])('maps upstreamStatus %i to UpstreamRefusedError on both endpoints', async (upstreamStatus) => {
+    respond(424, JSON.stringify({ error: 'refused', upstreamStatus }));
+    await expect(fetchCircularsList(ids)).rejects.toMatchObject({ name: 'UpstreamRefusedError', status: upstreamStatus });
+    respond(424, JSON.stringify({ error: 'refused', upstreamStatus }));
+    await expect(fetchWeeklyDeals(ids)).rejects.toMatchObject({ name: 'UpstreamRefusedError', status: upstreamStatus });
+  });
+
+  it.each([
+    [500, 'Internal Server Error'],
+    [403, '<html>Cloudflare</html>'],
+    [424, JSON.stringify({ error: 'x', upstreamStatus: 500 })],
+  ])('keeps %i %s as an ordinary error', async (status, body) => {
+    respond(status, body);
+    await expect(fetchCircularsList(ids)).rejects.toMatchObject({ name: 'Error' });
   });
 });

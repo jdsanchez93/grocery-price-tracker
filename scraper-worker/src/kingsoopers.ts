@@ -1,3 +1,5 @@
+import { UpstreamRefusedError, upstreamError } from './errors.js';
+
 const CIRCULARS_URL = "https://api.kroger.com/digitalads/v1/circulars?filter.tags=SHOPPABLE&filter.tags=CLASSIC_VIEW";
 const DEALS_URL = "https://www.kingsoopers.com/atlas/v1/shoppable-weekly-deals/deals";
 const DEAL_DETAIL_URL = "https://www.kingsoopers.com/atlas/v1/shoppable-weekly-deals/deals";
@@ -68,6 +70,7 @@ export interface ScraperResponse {
   circularId: string;
   circularDates: { startDate: string; endDate: string };
   timezone: string;
+  bogoRefusedStatus?: number;
 }
 
 interface LafObject {
@@ -152,7 +155,7 @@ export async function fetchKingSoopersCirculars(
 
   if (!response.ok) {
     const errorBody = await response.text();
-    throw new Error(`Kroger circulars API error: ${response.status} - ${errorBody}`);
+    throw upstreamError(`Kroger circulars API error: ${response.status} - ${errorBody}`, response.status);
   }
 
   const json = await response.json();
@@ -277,7 +280,7 @@ async function fetchDealDetails(
   url.searchParams.set("filter.circularId", circularId);
 
   const response = await fetchWithTimeout(url.toString(), { headers });
-  if (!response.ok) throw new Error(`Unable to fetch deal details: ${response.status} - ${response.statusText}`);
+  if (!response.ok) throw upstreamError(`Unable to fetch deal details: ${response.status} - ${response.statusText}`, response.status);
   return (await response.json()) as ShoppableWeeklyDealDetailsResponse;
 }
 
@@ -295,7 +298,7 @@ export async function scrapeKingSoopers(
   const response = await fetchWithTimeout(url.toString(), { headers });
   if (!response.ok) {
     const errorBody = await response.text();
-    throw new Error(`Failed to fetch deals: ${response.status} - ${errorBody}`);
+    throw upstreamError(`Failed to fetch deals: ${response.status} - ${errorBody}`, response.status);
   }
 
   const json: KingSoopersApiResponse = await response.json();
@@ -303,11 +306,18 @@ export async function scrapeKingSoopers(
   const deals = ads.map(standardizeKingSoopersAd);
 
   const bogoData: BogoItem[] = [];
+  let bogoRefusedStatus: number | undefined;
 
   for (let i = 0; i < ads.length; i++) {
     const ad = ads[i];
     const isBogo = ad.pricingTemplate === "_KRGR_BOGO" || ad.pricingTemplate === "_KRGR_BOGO %";
     if (!isBogo || deals[i].priceNumber !== null || !ad.id) continue;
+
+    // Kroger refused a detail request: keep the deals we have, ask for no more.
+    if (bogoRefusedStatus !== undefined) {
+      bogoData.push({ dealIndex: i, ad, upcs: [], dealDetails: {} });
+      continue;
+    }
 
     try {
       const dealDetails = await fetchDealDetails(ad.id, circularId, headers);
@@ -315,10 +325,11 @@ export async function scrapeKingSoopers(
       bogoData.push({ dealIndex: i, ad, upcs, dealDetails });
     } catch (err) {
       console.error(`Failed to fetch deal details for ${ad.id}:`, err);
+      if (err instanceof UpstreamRefusedError) bogoRefusedStatus = err.status;
       // Include with empty upcs so Lambda knows this deal needs resolution but has no UPCs
       bogoData.push({ dealIndex: i, ad, upcs: [], dealDetails: {} });
     }
   }
 
-  return { deals, bogoData, circularId, circularDates, timezone };
+  return { deals, bogoData, circularId, circularDates, timezone, bogoRefusedStatus };
 }

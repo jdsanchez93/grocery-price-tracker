@@ -1,10 +1,15 @@
 import { writeDeals, writeCircular, getCircular, deleteCircularAndDeals } from '../db/client';
-import { SafewayIdentifiers, getWeekIdForDate, todayInStoreTz } from '../types/database';
+import { SafewayIdentifiers, circularWeekId, todayInStoreTz } from '../types/database';
 import { findCanonicalProductId } from './products';
 import type { StandardDeal } from './types';
-import { NoCircularError } from './errors';
+import { NoCircularError, UpstreamRefusedError, isRefusalStatus } from './errors';
 
 export { NoCircularError };
+
+function flippError(status: number, body: string): Error {
+  const message = `Flipp API error: ${status} - ${body}`;
+  return isRefusalStatus(status) ? new UpstreamRefusedError(message, status) : new Error(message);
+}
 
 export interface WeeklyAdMetadata {
   circularId: string;
@@ -90,7 +95,7 @@ export async function fetchPublications(
 
   if (!response.ok) {
     const errorBody = await response.text();
-    throw new Error(`Flipp API error: ${response.status} - ${errorBody}`);
+    throw flippError(response.status, errorBody);
   }
 
   const json: FlippPublication[] = await response.json();
@@ -141,6 +146,24 @@ export function extractWeeklyAds(
 }
 
 /**
+ * Pick the weekly ad a scrape targets from `extractWeeklyAds` output (sorted by
+ * startDate). `today` is the store-local "YYYY-MM-DD".
+ *   - preview: the first ad that starts after today.
+ *   - otherwise: the first ad whose date range covers today.
+ * Shared by `fetchAndPersistWeeklyDeals` and the live-circular check so the
+ * check's "already stored?" answer is about the same ad a scrape would fetch.
+ */
+export function selectWeeklyAd(
+  ads: WeeklyAdMetadata[],
+  today: string,
+  preview: boolean
+): WeeklyAdMetadata | undefined {
+  return preview
+    ? ads.find((a) => a.startDate > today)
+    : ads.find((a) => a.startDate <= today && today <= a.endDate);
+}
+
+/**
  * Fetch products for a specific publication from Flipp API
  */
 export async function fetchProducts(
@@ -163,7 +186,7 @@ export async function fetchProducts(
 
   if (!response.ok) {
     const errorBody = await response.text();
-    throw new Error(`Flipp API error: ${response.status} - ${errorBody}`);
+    throw flippError(response.status, errorBody);
   }
 
   const json: FlippProduct[] = await response.json();
@@ -398,9 +421,7 @@ export async function fetchAndPersistWeeklyDeals(
   const ads = extractWeeklyAds(publications);
 
   const today = todayInStoreTz(timezone);
-  const target = preview
-    ? ads.find((a) => a.startDate > today)
-    : ads.find((a) => a.startDate <= today && today <= a.endDate);
+  const target = selectWeeklyAd(ads, today, preview);
 
   if (!target) {
     throw new NoCircularError(
@@ -410,7 +431,7 @@ export async function fetchAndPersistWeeklyDeals(
 
   const circularId = target.circularId;
   const circularDates = { startDate: target.startDate, endDate: target.endDate };
-  const weekId = getWeekIdForDate(new Date(target.startDate + 'T12:00:00'));
+  const weekId = circularWeekId(target.startDate);
 
   const existingCircular = await getCircular(storeInstanceId, weekId);
   if (!force && existingCircular && existingCircular.circularId === circularId) {

@@ -580,12 +580,20 @@ export async function findActiveCircular(
   storeInstanceId: string,
   timezone: string
 ): Promise<CircularItem | null> {
-  const today = todayInStoreTz(timezone);
+  return findCircularCovering(storeInstanceId, todayInStoreTz(timezone));
+}
+
+// The stored circular whose dates include `date` (store-local "YYYY-MM-DD"), or
+// null. Same lookup as findActiveCircular, for a date other than today.
+export async function findCircularCovering(
+  storeInstanceId: string,
+  date: string
+): Promise<CircularItem | null> {
   const candidates = await Promise.all(
-    candidateWeekIds(today).map((weekId) => getCircular(storeInstanceId, weekId))
+    candidateWeekIds(date).map((weekId) => getCircular(storeInstanceId, weekId))
   );
   const covering = candidates.filter(
-    (c): c is CircularItem => c !== null && c.startDate <= today && today <= c.endDate
+    (c): c is CircularItem => c !== null && c.startDate <= date && date <= c.endDate
   );
   covering.sort((a, b) => b.startDate.localeCompare(a.startDate));
   return covering[0] ?? null;
